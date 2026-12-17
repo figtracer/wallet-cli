@@ -62,9 +62,13 @@ export const groupings = ['day', 'key', 'service'] as const
 /** An item of the API's response, with the fields that the CLI reads. */
 type Entry = {
   data?: {
+    /** The account that authorized the access key of an `access-key-created` item. */
+    account?: string | undefined
     attribution?: string | undefined
     direction?: 'in' | 'out' | undefined
     memo?: string | undefined
+    /** The access key of an `access-key-created` item. */
+    publicKey?: string | undefined
     recipient?: string | undefined
     sender?: string | undefined
     signer?: string | undefined
@@ -83,8 +87,17 @@ type Entry = {
   type: string
 }
 
+/** A page of the API's response. */
+type Page = { data: Entry[]; nextCursor: string | null }
+
 /** The most pages that one {@link list} reads, so a sparse filter cannot read the whole history. */
 const maxPages = 20
+
+/**
+ * The most pages that one {@link grants} reads. The API's type filter returns sparse pages, such as
+ * 27 grants over 29 pages for one mainnet account, and a partial list hides access keys that sign.
+ */
+const maxGrantPages = 100
 
 /**
  * Parses `--since`: a duration back from now, such as `7d`, `12h`, or `30m`, or an ISO 8601 date.
@@ -173,6 +186,62 @@ export declare namespace list {
   }
 }
 
+/**
+ * Reads every access key that `account` authorized from the Tempo API's `access-key-created` items,
+ * oldest first. The protocol emits `KeyAuthorized` for each grant, also for admin access keys of
+ * earlier hardforks, and never authorizes a key ID twice. Reads at most {@link maxGrantPages} pages.
+ *
+ * @throws {Errors.CliError} As {@link list} does.
+ */
+export async function grants(network: Network.Network, options: grants.Options) {
+  const { account } = options
+  const grants: grants.Grant[] = []
+  let cursor: string | undefined
+  let pages = 0
+
+  do {
+    const url = new URL(`/v1/addresses/${account}/activities`, network.apiUrl)
+    url.searchParams.set('chainId', String(network.chainId))
+    url.searchParams.set('limit', '50')
+    url.searchParams.set('type', 'access-key-created')
+    if (cursor) url.searchParams.set('cursor', cursor)
+
+    const body = await read(url, options.env ?? process.env)
+    for (const entry of body.data) {
+      const key = entry.data?.publicKey
+      // The feed also lists the grants of other accounts to this account as their access key.
+      if (!key || entry.data?.account?.toLowerCase() !== account.toLowerCase()) continue
+      grants.push({
+        address: key as `0x${string}`,
+        hash: entry.transactionHash,
+        timestamp: entry.timestamp,
+      })
+    }
+    cursor = body.nextCursor ?? undefined
+    pages++
+  } while (cursor && pages < maxGrantPages)
+
+  return { complete: !cursor, grants: grants.reverse() }
+}
+
+export declare namespace grants {
+  type Options = {
+    /** The account whose grants to read. */
+    account: `0x${string}`
+    /** The environment, for `TEMPO_API_KEY`. Defaults to `process.env`. */
+    env?: NodeJS.ProcessEnv | undefined
+  }
+
+  type Grant = {
+    /** The access key's address, its key ID. */
+    address: `0x${string}`
+    /** The hash of the transaction that authorized it. */
+    hash: string
+    /** When the block that authorized it landed, as an ISO 8601 string. */
+    timestamp: string
+  }
+}
+
 /** Sums `items` by service, access key, or UTC day, in the order that each group first appears. */
 export function group(items: readonly Item[], by: (typeof groupings)[number]): Group[] {
   const groups = new Map<
@@ -207,8 +276,11 @@ export function group(items: readonly Item[], by: (typeof groupings)[number]): G
   }))
 }
 
-/** Fetches a page of the API. */
-async function read(url: URL, env: NodeJS.ProcessEnv) {
+/**
+ * Fetches a page of the API. Without an API key, the API allows 20 requests a minute, fewer than
+ * a long read takes, so a refusal waits out its `retry-after` seconds, up to 3 times in a row.
+ */
+async function read(url: URL, env: NodeJS.ProcessEnv, attempt = 0): Promise<Page> {
   const response = await fetch(url, {
     headers: {
       accept: 'application/json',
@@ -222,8 +294,14 @@ async function read(url: URL, env: NodeJS.ProcessEnv) {
       `The Tempo API at ${url.origin} did not answer. Check TEMPO_API_URL and the network connection.`,
     )
   })
+  const delay = Number(response.headers.get('retry-after'))
+  if (response.status === 429 && attempt < 3 && delay > 0 && delay <= 60) {
+    await response.body?.cancel()
+    await new Promise((resolve) => setTimeout(resolve, delay * 1000))
+    return read(url, env, attempt + 1)
+  }
   const body = (await response.json().catch(() => undefined)) as
-    | { data: Entry[]; error?: undefined; nextCursor: string | null }
+    | (Page & { error?: undefined })
     | { error: { code?: string; details?: { message?: string }[]; message?: string } }
     | undefined
   if (response.ok && body && !body.error) return body

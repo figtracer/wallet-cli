@@ -1,10 +1,13 @@
 /**
  * The user's Tempo Account as Tempo ID reports it: its owner keys, who holds each, and whether it
  * is a configurable account. Upgrades an account to a configurable one in place, so it keeps its
- * address.
+ * address. Lists what can still sign for an account on chain.
  * @module
  */
+import * as Activity from './Activity.ts'
 import * as Errors from './Errors.ts'
+import type * as Network from './Network.ts'
+import * as Rpc from './Rpc.ts'
 import type * as TempoId from './TempoId.ts'
 
 /** The Tempo Account, as the CLI shows it. */
@@ -51,6 +54,77 @@ export async function upgrade(accounts: TempoId.Instance): Promise<Account> {
     throw await normalize(error)
   })
   return from(account)
+}
+
+/** An access key that an account authorized, and whether it can still sign. */
+export type Signer = {
+  /** The access key's address, its key ID. */
+  address: string
+  /** When the access key was authorized, as an ISO 8601 string. */
+  authorizedAt: string
+  /** When the access key expires, as an ISO 8601 string. Null for one that never expires or that the account revoked. */
+  expiresAt: string | null
+  /** The hash of the transaction that authorized it. */
+  hash: string
+  /** Whether the chain enforces spending limits on it. Null for a revoked one. */
+  spending: 'limited' | 'unlimited' | null
+  /** `active` for an access key that can sign, else why it cannot. */
+  status: 'active' | 'expired' | 'revoked'
+  /** The signature type, `configurable` for another account. Null for a revoked one. */
+  type: string | null
+}
+
+/**
+ * Lists what can sign for `account` on chain: whether its original key is retired (TIP-1113), and
+ * every access key that it authorized, active ones first. Migration keeps access keys, so this
+ * shows the access keys that survive it. Reads the grants from the Tempo API and their state from
+ * the node.
+ *
+ * @throws {Errors.CliError} With `E_NETWORK`, `E_HTTP`, or `E_USAGE` when the Tempo API fails.
+ */
+export async function signers(network: Network.Network, options: signers.Options) {
+  const { account } = options
+  const { complete, grants } = await Activity.grants(network, options)
+  const state = await Rpc.signers(network, {
+    account,
+    keys: grants.map((grant) => grant.address),
+  })
+  const now = BigInt(Math.floor(Date.now() / 1000))
+  const order = { active: 0, expired: 1, revoked: 2 } as const
+
+  const keys = grants
+    .map((grant, index): Signer => {
+      const entry = state.grants[index] as Rpc.Grant
+      const status = (() => {
+        if (entry.revoked || entry.expiry === 0n) return 'revoked'
+        if (entry.expiry <= now) return 'expired'
+        return 'active'
+      })()
+      const live = status !== 'revoked'
+      // A JavaScript date ends before the year 275760, so a later expiry means none.
+      const never = entry.expiry * 1000n > 8_640_000_000_000_000n
+      return {
+        address: grant.address,
+        authorizedAt: grant.timestamp,
+        expiresAt: live && !never ? new Date(Number(entry.expiry) * 1000).toISOString() : null,
+        hash: grant.hash,
+        spending: live ? (entry.limited ? 'limited' : 'unlimited') : null,
+        status,
+        type: live ? entry.type : null,
+      }
+    })
+    .sort((a, b) => order[a.status] - order[b.status])
+
+  return { complete, keys, originalKey: state.retired ? 'retired' : 'active' } as const
+}
+
+export declare namespace signers {
+  type Options = {
+    /** The account to inspect. */
+    account: `0x${string}`
+    /** The environment, for `TEMPO_API_KEY`. Defaults to `process.env`. */
+    env?: NodeJS.ProcessEnv | undefined
+  }
 }
 
 /** Returns the CLI's account of the SDK's. */

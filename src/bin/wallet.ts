@@ -11,6 +11,7 @@ import pkg from '../../package.json' with { type: 'json' }
 // The routes in alphabetical order, which help lists. A dynamic import keeps each command's graph out of startup.
 const routes = {
   account: () => import('../commands/wallet/account/index.ts'),
+  'account signers': () => import('../commands/wallet/account/signers.ts'),
   'account upgrade': () => import('../commands/wallet/account/upgrade.ts'),
   activity: () => import('../commands/wallet/activity.ts'),
   address: () => import('../commands/wallet/address.ts'),

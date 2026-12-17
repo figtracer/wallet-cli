@@ -61,6 +61,7 @@ tempo request --sse-json https://api.example.com/stream
 | ------------------------------------------- | ---------------------------------------------------------------- |
 | Show the account, access keys, and balances | `tempo wallet whoami`                                            |
 | Show the balances                           | `tempo wallet balance`                                           |
+| List the access keys that still sign        | `tempo wallet account signers`                                   |
 | Add funds                                   | `tempo wallet fund`                                              |
 | Send tokens                                 | `tempo wallet send 5 USDC.e 0x...`                               |
 | Ask for a payment and wait for it           | `tempo wallet receive 5 USDC.e --wait`                           |

@@ -34,7 +34,13 @@ export default Cli.command({
     await Context.session(context)
     const accounts = await context.accounts()
     const current = await Account.get(accounts)
-    const cta = { commands: [{ command: 'account', description: 'Show the owners' }] }
+    const cta = {
+      commands: [
+        { command: 'account', description: 'Show the owners' },
+        // The upgrade keeps every access key, which still signs until the owners revoke it.
+        { command: 'account signers', description: 'List the access keys that still sign' },
+      ],
+    }
     if (current.configurable)
       return c.ok({ ...current, network: context.network.name, upgraded: false }, { cta })
 

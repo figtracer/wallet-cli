@@ -9,9 +9,13 @@ import * as Tokens from './Tokens.ts'
 /**
  * Returns a Viem client of `network`'s node. Callers pass it to the functions of `viem/actions`
  * and the `Actions` of `viem/tempo`. A client extended with action decorators costs hundreds of
- * thousands of type instantiations in each importer, so this one has none.
+ * thousands of type instantiations in each importer, so this one has none. With `multicall`,
+ * concurrent reads go out in Multicall3 calls, on chains that deploy it.
  */
-export async function client(network: Network.Network): Promise<import('viem').Client> {
+export async function client(
+  network: Network.Network,
+  options: { multicall?: boolean | undefined } = {},
+): Promise<import('viem').Client> {
   const [{ createClient, defineChain, http }, chains] = await Promise.all([
     import('viem'),
     import('viem/tempo/chains'),
@@ -27,7 +31,11 @@ export async function client(network: Network.Network): Promise<import('viem').C
     id: network.chainId,
     rpcUrls: { default: { http: [network.rpcUrl] } },
   })
-  return createClient({ chain, transport: http(network.rpcUrl, { batch: true }) })
+  return createClient({
+    batch: { multicall: options.multicall ?? false },
+    chain,
+    transport: http(network.rpcUrl, { batch: true }),
+  })
 }
 
 /**
@@ -106,6 +114,51 @@ export async function accessKey(
     revoked: metadata?.isRevoked,
     spendPolicy:
       metadata && metadata.address.toLowerCase() !== zero ? metadata.spendPolicy : undefined,
+  }
+}
+
+/** An access key that an account authorized, as the chain holds it now. */
+export type Grant = {
+  /** The access key's address, its key ID. */
+  address: `0x${string}`
+  /** When the access key expires, in seconds. `0` for a revoked one. The maximum `uint64` for one that never expires. */
+  expiry: bigint
+  /** Whether the chain enforces spending limits on it. `false` for a revoked one. */
+  limited: boolean
+  /** Whether the account revoked it. */
+  revoked: boolean
+  /** The signature type, `configurable` for another account. `secp256k1` for a revoked one. */
+  type: 'configurable' | 'p256' | 'secp256k1' | 'webAuthn'
+}
+
+/**
+ * Reads what can sign for `account`: whether its original key is retired, which is true once it
+ * holds a configuration commitment (TIP-1113), and the state of each access key in `keys`. All
+ * reads go out in one batch of Multicall3 calls, since a node limits the calls of one batch.
+ */
+export async function signers(
+  network: Network.Network,
+  options: { account: `0x${string}`; keys: readonly `0x${string}`[] },
+): Promise<{ grants: Grant[]; retired: boolean }> {
+  const [rpc, { Actions }] = await Promise.all([
+    client(network, { multicall: true }),
+    import('viem/tempo'),
+  ])
+  const [commitment, ...metadata] = await Promise.all([
+    Actions.accounts.getConfigCommitment(rpc as never, { account: options.account }),
+    ...options.keys.map((accessKey) =>
+      Actions.accessKey.getMetadata(rpc as never, { accessKey, account: options.account }),
+    ),
+  ])
+  return {
+    grants: metadata.map((entry, index) => ({
+      address: options.keys[index] as `0x${string}`,
+      expiry: entry.expiry,
+      limited: entry.spendPolicy === 'limited',
+      revoked: entry.isRevoked,
+      type: entry.keyType,
+    })),
+    retired: BigInt(commitment) !== 0n,
   }
 }
 

@@ -1,8 +1,14 @@
 /**
  * `tempo wallet account` and `account upgrade` against the local Tempo ID, for a user whose first
- * account a server key owns and for one whose passkey owns it.
+ * account a server key owns and for one whose passkey owns it. `account signers` against the local
+ * Tempo API and node, for an account that its original key upgrades after it authorized access keys.
  * @module
  */
+import { createClient, http } from 'viem'
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { Actions } from 'viem/tempo'
+
+import * as Chain from '../stack/Chain.ts'
 import * as Device from '../stack/Device.ts'
 import * as Cli from './Cli.ts'
 import * as Env from './Env.ts'
@@ -66,6 +72,134 @@ describe('account', () => {
 
   test('fails with E_NOT_AUTHENTICATED when signed out', async () => {
     const run = await Cli.run(['wallet', 'account'], { home: Env.home() })
+
+    expect(run.exitCode).toBe(4)
+    expect(run.json).toMatchObject({ code: 'E_NOT_AUTHENTICATED' })
+  })
+})
+
+describe('account signers', () => {
+  const home = Env.home()
+
+  test('lists the access keys that survive an upgrade, and the retired original key', async () => {
+    const root = privateKeyToAccount(generatePrivateKey())
+    await Chain.fund(root.address)
+    const client = createClient({
+      account: root,
+      chain: Chain.chain,
+      transport: http(Chain.rpcUrl),
+    })
+    const [limited, unlimited, revoked] = [0, 1, 2].map(
+      () => privateKeyToAccount(generatePrivateKey()).address,
+    ) as [`0x${string}`, `0x${string}`, `0x${string}`]
+    const expiry = Math.floor(Date.now() / 1000) + 3_600
+
+    await Actions.accessKey.authorizeSync(client, {
+      accessKey: { address: limited, type: 'secp256k1' },
+      expiry,
+      limits: [{ limit: 1_000_000n, token: Chain.tokens.pathUsd }],
+    })
+    await Actions.accessKey.authorizeSync(client, {
+      accessKey: { address: unlimited, type: 'secp256k1' },
+    })
+    await Actions.accessKey.authorizeSync(client, {
+      accessKey: { address: revoked, type: 'secp256k1' },
+    })
+    await Actions.accessKey.revokeSync(client, { accessKey: revoked })
+    await Actions.accounts.upgradeSync(client, {
+      owners: [{ owner: privateKeyToAccount(generatePrivateKey()).address, weight: 1 }],
+      threshold: 1,
+    })
+
+    // tidx indexes the blocks, and the API caches each page for a few seconds.
+    await expect
+      .poll(
+        async () => {
+          const run = await Cli.run(['wallet', 'account', 'signers', root.address], { home })
+          return run.json?.keys?.length ?? 0
+        },
+        { interval: 2_000, timeout: 120_000 },
+      )
+      .toBe(3)
+    const run = await Cli.run(['wallet', 'account', 'signers', root.address], { home })
+
+    expect(run.exitCode).toBe(0)
+    expect(run.json).toEqual({
+      account: root.address,
+      complete: true,
+      keys: [
+        {
+          address: limited.toLowerCase(),
+          authorizedAt: expect.any(String),
+          expiresAt: new Date(expiry * 1000).toISOString(),
+          hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+          spending: 'limited',
+          status: 'active',
+          type: 'secp256k1',
+        },
+        {
+          address: unlimited.toLowerCase(),
+          authorizedAt: expect.any(String),
+          expiresAt: null,
+          hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+          spending: 'unlimited',
+          status: 'active',
+          type: 'secp256k1',
+        },
+        {
+          address: revoked.toLowerCase(),
+          authorizedAt: expect.any(String),
+          expiresAt: null,
+          hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+          spending: null,
+          status: 'revoked',
+          type: null,
+        },
+      ],
+      network: 'local',
+      originalKey: 'retired',
+    })
+  })
+
+  test('shows an account without access keys, whose original key still signs, also at a terminal', async () => {
+    const { address } = privateKeyToAccount(generatePrivateKey())
+    const run = await Cli.run(['wallet', 'account', 'signers', address], { home })
+
+    expect(run.exitCode).toBe(0)
+    expect(run.json).toEqual({
+      account: address,
+      complete: true,
+      keys: [],
+      network: 'local',
+      originalKey: 'active',
+    })
+
+    const tty = await Cli.run(['wallet', 'account', 'signers', address], {
+      env: { NO_COLOR: '1' },
+      home,
+      tty: true,
+    })
+    expect(tty.stdout.replace(address, '<account>')).toMatchInlineSnapshot(`
+      "Account       <account>
+      Original key  active, until the account upgrades
+      Network       local
+
+      No access keys on local.
+
+      0 access keys can sign for the account.
+      "
+    `)
+  })
+
+  test('fails with E_USAGE for a value that is no address', async () => {
+    const run = await Cli.run(['wallet', 'account', 'signers', '0x123'], { home })
+
+    expect(run.exitCode).toBe(2)
+    expect(run.json).toMatchObject({ code: 'E_USAGE' })
+  })
+
+  test('fails with E_NOT_AUTHENTICATED without an address when signed out', async () => {
+    const run = await Cli.run(['wallet', 'account', 'signers'], { home: Env.home() })
 
     expect(run.exitCode).toBe(4)
     expect(run.json).toMatchObject({ code: 'E_NOT_AUTHENTICATED' })

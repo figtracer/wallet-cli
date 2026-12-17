@@ -66,6 +66,7 @@ Access keys of the earlier CLI keep working. After `login`, the CLI copies the a
 | Task                             | Command                                                               |
 | -------------------------------- | --------------------------------------------------------------------- |
 | Show the account and access keys | `tempo wallet whoami`                                                 |
+| List access keys that still sign | `tempo wallet account signers`                                        |
 | Send tokens                      | `tempo wallet send <amount> <token> <to>`                             |
 | Request a payment                | `tempo wallet receive <amount> --wait`                                |
 | Wait again for a request's memo  | `tempo wallet receive <amount> --memo <memo> --wait --from-block <n>` |
