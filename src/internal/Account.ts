@@ -9,6 +9,7 @@ import * as Errors from './Errors.ts'
 import type * as Network from './Network.ts'
 import * as Rpc from './Rpc.ts'
 import type * as TempoId from './TempoId.ts'
+import * as Tokens from './Tokens.ts'
 
 /** The Tempo Account, as the CLI shows it. */
 export type Account = {
@@ -62,6 +63,8 @@ export type Signer = {
   address: string
   /** When the access key was authorized, as an ISO 8601 string. */
   authorizedAt: string
+  /** `any` for an access key that may call any contract, else the contracts that it may call. Null for one that cannot sign. */
+  calls: 'any' | string[] | null
   /** When the access key expires, as an ISO 8601 string. Null for one that never expires or that the account revoked. */
   expiresAt: string | null
   /** The hash of the transaction that authorized it. */
@@ -74,19 +77,44 @@ export type Signer = {
   type: string | null
 }
 
+/** A payment channel that the account funded, whose vouchers can still move its deposit to the payee. */
+export type Channel = {
+  /** Whether the payer requested to close it. */
+  closing: boolean
+  /** The channel's ID. */
+  id: string
+  /** The hash of the transaction that opened it. */
+  hash: string
+  /** When the channel opened, as an ISO 8601 string. */
+  openedAt: string
+  /** The address that the vouchers pay. */
+  payee: string
+  /** The deposit that vouchers can still move to the payee, in token units. */
+  remaining: string
+  /** The address whose vouchers the channel accepts. */
+  signer: string
+  /** Whether the signer is the account's own original key, which settles vouchers even once retired. */
+  signerIsOriginalKey: boolean
+  /** The token's symbol, when the API names it. */
+  symbol: string | null
+  /** The token's address. */
+  token: string
+}
+
 /**
- * Lists what can sign for `account` on chain: whether its original key is retired (TIP-1113), and
- * every access key that it authorized, active ones first. Migration keeps access keys, so this
- * shows the access keys that survive it. Reads the grants from the Tempo API and their state from
- * the node.
+ * Lists what can sign for `account` on chain: whether its original key is retired (TIP-1113), every
+ * access key that it authorized, active ones first, and each payment channel that it funded whose
+ * deposit vouchers can still move. Migration keeps access keys and channel deposits, so this shows
+ * what survives it. Reads the grants from the Tempo API and their state from the node.
  *
  * @throws {Errors.CliError} With `E_NETWORK`, `E_HTTP`, or `E_USAGE` when the Tempo API fails.
  */
 export async function signers(network: Network.Network, options: signers.Options) {
   const { account } = options
-  const { complete, grants } = await Activity.grants(network, options)
+  const { channels, complete, grants } = await Activity.grants(network, options)
   const state = await Rpc.signers(network, {
     account,
+    channels: channels.map((channel) => channel.id),
     keys: grants.map((grant) => grant.address),
   })
   const now = BigInt(Math.floor(Date.now() / 1000))
@@ -106,6 +134,7 @@ export async function signers(network: Network.Network, options: signers.Options
       return {
         address: grant.address,
         authorizedAt: grant.timestamp,
+        calls: status === 'active' ? (entry.calls ? [...entry.calls] : 'any') : null,
         expiresAt: live && !never ? new Date(Number(entry.expiry) * 1000).toISOString() : null,
         hash: grant.hash,
         spending: live ? (entry.limited ? 'limited' : 'unlimited') : null,
@@ -115,7 +144,31 @@ export async function signers(network: Network.Network, options: signers.Options
     })
     .sort((a, b) => order[a.status] - order[b.status])
 
-  return { complete, keys, originalKey: state.retired ? 'retired' : 'active' } as const
+  const open = channels.flatMap((channel, index): Channel[] => {
+    const { closing, deposit, settled } = state.channels[index] as Rpc.ChannelState
+    if (deposit <= settled) return []
+    return [
+      {
+        closing,
+        hash: channel.hash,
+        id: channel.id,
+        openedAt: channel.timestamp,
+        payee: channel.payee,
+        remaining: Tokens.format(deposit - settled),
+        signer: channel.signer,
+        signerIsOriginalKey: channel.signer === account.toLowerCase(),
+        symbol: channel.symbol,
+        token: channel.token,
+      },
+    ]
+  })
+
+  return {
+    channels: open,
+    complete,
+    keys,
+    originalKey: state.retired ? 'retired' : 'active',
+  } as const
 }
 
 export declare namespace signers {

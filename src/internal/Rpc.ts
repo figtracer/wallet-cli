@@ -121,6 +121,8 @@ export async function accessKey(
 export type Grant = {
   /** The access key's address, its key ID. */
   address: `0x${string}`
+  /** The contracts that it may call, or `undefined` when it may call any contract. Empty for one that cannot sign. */
+  calls: readonly `0x${string}`[] | undefined
   /** When the access key expires, in seconds. `0` for a revoked one. The maximum `uint64` for one that never expires. */
   expiry: bigint
   /** Whether the chain enforces spending limits on it. `false` for a revoked one. */
@@ -131,33 +133,75 @@ export type Grant = {
   type: 'configurable' | 'p256' | 'secp256k1' | 'webAuthn'
 }
 
+/** A payment channel's state, in base units of its token. */
+export type ChannelState = {
+  /** Whether the payer requested to close it. */
+  closing: boolean
+  /** The deposit. `0` once the channel closed. */
+  deposit: bigint
+  /** The amount that the payee settled. */
+  settled: bigint
+}
+
 /**
  * Reads what can sign for `account`: whether its original key is retired, which is true once it
- * holds a configuration commitment (TIP-1113), and the state of each access key in `keys`. All
- * reads go out in one batch of Multicall3 calls, since a node limits the calls of one batch.
+ * holds a configuration commitment (TIP-1113), the state and call scopes of each access key in
+ * `keys`, and the state of each payment channel in `channels`. All reads go out in one batch of
+ * Multicall3 calls, since a node limits the calls of one batch.
  */
 export async function signers(
   network: Network.Network,
-  options: { account: `0x${string}`; keys: readonly `0x${string}`[] },
-): Promise<{ grants: Grant[]; retired: boolean }> {
-  const [rpc, { Actions }] = await Promise.all([
+  options: {
+    account: `0x${string}`
+    channels: readonly `0x${string}`[]
+    keys: readonly `0x${string}`[]
+  },
+): Promise<{ channels: ChannelState[]; grants: Grant[]; retired: boolean }> {
+  const { account } = options
+  const [rpc, { Abis, Actions, Addresses }, { readContract }] = await Promise.all([
     client(network, { multicall: true }),
     import('viem/tempo'),
+    import('viem/actions'),
   ])
-  const [commitment, ...metadata] = await Promise.all([
-    Actions.accounts.getConfigCommitment(rpc as never, { account: options.account }),
-    ...options.keys.map((accessKey) =>
-      Actions.accessKey.getMetadata(rpc as never, { accessKey, account: options.account }),
+  const [commitment, metadata, scopes, channels] = await Promise.all([
+    Actions.accounts.getConfigCommitment(rpc as never, { account }),
+    Promise.all(
+      options.keys.map((accessKey) =>
+        Actions.accessKey.getMetadata(rpc as never, { accessKey, account }),
+      ),
+    ),
+    // No action of `viem/tempo` reads the scopes of an access key.
+    Promise.all(
+      options.keys.map((keyId) =>
+        readContract(rpc, {
+          abi: Abis.accountKeychain,
+          address: Addresses.accountKeychain,
+          args: [account, keyId],
+          functionName: 'getAllowedCalls',
+        }),
+      ),
+    ),
+    Promise.all(
+      options.channels.map((channel) => Actions.channel.getStates(rpc as never, { channel })),
     ),
   ])
   return {
-    grants: metadata.map((entry, index) => ({
-      address: options.keys[index] as `0x${string}`,
-      expiry: entry.expiry,
-      limited: entry.spendPolicy === 'limited',
-      revoked: entry.isRevoked,
-      type: entry.keyType,
+    channels: channels.map((state) => ({
+      closing: state.closeRequestedAt !== 0,
+      deposit: state.deposit,
+      settled: state.settled,
     })),
+    grants: metadata.map((entry, index) => {
+      const [scoped, calls] = scopes[index] as (typeof scopes)[number]
+      return {
+        address: options.keys[index] as `0x${string}`,
+        calls: scoped ? calls.map((call) => call.target) : undefined,
+        expiry: entry.expiry,
+        limited: entry.spendPolicy === 'limited',
+        revoked: entry.isRevoked,
+        type: entry.keyType,
+      }
+    }),
     retired: BigInt(commitment) !== 0n,
   }
 }

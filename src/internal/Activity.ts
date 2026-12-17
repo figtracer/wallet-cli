@@ -65,8 +65,12 @@ type Entry = {
     /** The account that authorized the access key of an `access-key-created` item. */
     account?: string | undefined
     attribution?: string | undefined
+    /** The channel of a `channel-opened` item. */
+    channelId?: string | undefined
     direction?: 'in' | 'out' | undefined
     memo?: string | undefined
+    /** The payer of a `channel-opened` item. */
+    payer?: string | undefined
     /** The access key of an `access-key-created` item. */
     publicKey?: string | undefined
     recipient?: string | undefined
@@ -79,6 +83,8 @@ type Entry = {
       | { address: string; currency?: string | undefined; symbol?: string | undefined }
       | undefined
   }
+  /** The decoded logs of the item's transaction, with `logs=true`. */
+  events?: { args?: Record<string, string | undefined>; eventName?: string }[] | undefined
   id: string
   perspective: 'incoming' | 'outgoing'
   timestamp: string
@@ -187,15 +193,18 @@ export declare namespace list {
 }
 
 /**
- * Reads every access key that `account` authorized from the Tempo API's `access-key-created` items,
- * oldest first. The protocol emits `KeyAuthorized` for each grant, also for admin access keys of
- * earlier hardforks, and never authorizes a key ID twice. Reads at most {@link maxGrantPages} pages.
+ * Reads what `account` authorized to sign for it from the Tempo API, oldest first: each access key
+ * of its `access-key-created` items, and each payment channel of its `channel-opened` items. The
+ * protocol emits `KeyAuthorized` for each grant, also for admin access keys of earlier hardforks,
+ * and never authorizes a key ID twice. Reads at most {@link maxGrantPages} pages.
  *
  * @throws {Errors.CliError} As {@link list} does.
  */
 export async function grants(network: Network.Network, options: grants.Options) {
   const { account } = options
-  const grants: grants.Grant[] = []
+  const self = account.toLowerCase()
+  const channels: grants.Channel[] = []
+  const keys: grants.Grant[] = []
   let cursor: string | undefined
   let pages = 0
 
@@ -203,25 +212,47 @@ export async function grants(network: Network.Network, options: grants.Options) 
     const url = new URL(`/v1/addresses/${account}/activities`, network.apiUrl)
     url.searchParams.set('chainId', String(network.chainId))
     url.searchParams.set('limit', '50')
-    url.searchParams.set('type', 'access-key-created')
+    // The items name no voucher signer, which only the `ChannelOpened` log holds.
+    url.searchParams.set('logs', 'true')
+    url.searchParams.set('type', 'access-key-created,channel-opened')
     if (cursor) url.searchParams.set('cursor', cursor)
 
     const body = await read(url, options.env ?? process.env)
     for (const entry of body.data) {
-      const key = entry.data?.publicKey
+      const data = entry.data ?? {}
+      const base = { hash: entry.transactionHash, timestamp: entry.timestamp }
       // The feed also lists the grants of other accounts to this account as their access key.
-      if (!key || entry.data?.account?.toLowerCase() !== account.toLowerCase()) continue
-      grants.push({
-        address: key as `0x${string}`,
-        hash: entry.transactionHash,
-        timestamp: entry.timestamp,
+      if (
+        entry.type === 'access-key-created' &&
+        data.publicKey &&
+        data.account?.toLowerCase() === self
+      )
+        keys.push({ ...base, address: data.publicKey as `0x${string}` })
+      if (entry.type !== 'channel-opened' || data.payer?.toLowerCase() !== self) continue
+      const opened = entry.events?.find(
+        (event) => event.eventName === 'ChannelOpened' && event.args?.channelId === data.channelId,
+      )?.args
+      if (!opened?.channelId || !opened.authorizedSigner) continue
+      const zero = '0x0000000000000000000000000000000000000000'
+      channels.push({
+        ...base,
+        id: opened.channelId as `0x${string}`,
+        payee: opened.payee ?? '',
+        // Without an authorized signer, the payer signs the vouchers.
+        signer: opened.authorizedSigner === zero ? self : opened.authorizedSigner.toLowerCase(),
+        // Anyone can name a token, so its symbol can hold escape sequences that a terminal would run.
+        symbol:
+          data.sourceToken?.symbol === undefined
+            ? null
+            : Errors.sanitize(data.sourceToken.symbol).replace(/[\t\n]/g, ''),
+        token: opened.token ?? '',
       })
     }
     cursor = body.nextCursor ?? undefined
     pages++
   } while (cursor && pages < maxGrantPages)
 
-  return { complete: !cursor, grants: grants.reverse() }
+  return { channels: channels.reverse(), complete: !cursor, grants: keys.reverse() }
 }
 
 export declare namespace grants {
@@ -239,6 +270,23 @@ export declare namespace grants {
     hash: string
     /** When the block that authorized it landed, as an ISO 8601 string. */
     timestamp: string
+  }
+
+  type Channel = {
+    /** The hash of the transaction that opened it. */
+    hash: string
+    /** The channel's ID. */
+    id: `0x${string}`
+    /** The address that the vouchers pay. */
+    payee: string
+    /** The address whose vouchers the channel accepts, in lowercase: the authorized signer, else the payer. */
+    signer: string
+    /** The token's symbol, when the API names it. */
+    symbol: string | null
+    /** When the block that opened it landed, as an ISO 8601 string. */
+    timestamp: string
+    /** The token's address. */
+    token: string
   }
 }
 

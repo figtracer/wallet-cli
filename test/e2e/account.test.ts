@@ -1,7 +1,8 @@
 /**
  * `tempo wallet account` and `account upgrade` against the local Tempo ID, for a user whose first
  * account a server key owns and for one whose passkey owns it. `account signers` against the local
- * Tempo API and node, for an account that its original key upgrades after it authorized access keys.
+ * Tempo API and node, for an account that its original key upgrades after it authorized access keys
+ * and funded a channel.
  * @module
  */
 import { createClient, http } from 'viem'
@@ -81,7 +82,7 @@ describe('account', () => {
 describe('account signers', () => {
   const home = Env.home()
 
-  test('lists the access keys that survive an upgrade, and the retired original key', async () => {
+  test('lists the access keys and the channel deposit that survive an upgrade, and the retired original key', async () => {
     const root = privateKeyToAccount(generatePrivateKey())
     await Chain.fund(root.address)
     const client = createClient({
@@ -106,6 +107,13 @@ describe('account signers', () => {
       accessKey: { address: revoked, type: 'secp256k1' },
     })
     await Actions.accessKey.revokeSync(client, { accessKey: revoked })
+    // Without an authorized signer, the original key signs the vouchers, also once it is retired.
+    const payee = privateKeyToAccount(generatePrivateKey()).address
+    await Actions.channel.openSync(client, {
+      deposit: 1_000_000n,
+      payee,
+      token: Chain.tokens.pathUsd,
+    })
     await Actions.accounts.upgradeSync(client, {
       owners: [{ owner: privateKeyToAccount(generatePrivateKey()).address, weight: 1 }],
       threshold: 1,
@@ -116,21 +124,36 @@ describe('account signers', () => {
       .poll(
         async () => {
           const run = await Cli.run(['wallet', 'account', 'signers', root.address], { home })
-          return run.json?.keys?.length ?? 0
+          return [run.json?.keys?.length, run.json?.channels?.length]
         },
         { interval: 2_000, timeout: 120_000 },
       )
-      .toBe(3)
+      .toEqual([3, 1])
     const run = await Cli.run(['wallet', 'account', 'signers', root.address], { home })
 
     expect(run.exitCode).toBe(0)
     expect(run.json).toEqual({
       account: root.address,
+      channels: [
+        {
+          closing: false,
+          hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+          id: expect.stringMatching(/^0x[0-9a-f]{64}$/),
+          openedAt: expect.any(String),
+          payee: payee.toLowerCase(),
+          remaining: '1',
+          signer: root.address.toLowerCase(),
+          signerIsOriginalKey: true,
+          symbol: 'pathUSD',
+          token: Chain.tokens.pathUsd.toLowerCase(),
+        },
+      ],
       complete: true,
       keys: [
         {
           address: limited.toLowerCase(),
           authorizedAt: expect.any(String),
+          calls: 'any',
           expiresAt: new Date(expiry * 1000).toISOString(),
           hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
           spending: 'limited',
@@ -140,6 +163,7 @@ describe('account signers', () => {
         {
           address: unlimited.toLowerCase(),
           authorizedAt: expect.any(String),
+          calls: 'any',
           expiresAt: null,
           hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
           spending: 'unlimited',
@@ -149,6 +173,7 @@ describe('account signers', () => {
         {
           address: revoked.toLowerCase(),
           authorizedAt: expect.any(String),
+          calls: null,
           expiresAt: null,
           hash: expect.stringMatching(/^0x[0-9a-f]{64}$/),
           spending: null,
@@ -168,6 +193,7 @@ describe('account signers', () => {
     expect(run.exitCode).toBe(0)
     expect(run.json).toEqual({
       account: address,
+      channels: [],
       complete: true,
       keys: [],
       network: 'local',

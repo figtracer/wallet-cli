@@ -20,10 +20,30 @@ export default Cli.command({
       .describe("The account to check. Defaults to the session's Tempo Account"),
   }),
   description:
-    'List what can still sign for the Tempo Account: its original key, and every access key it authorized.',
+    'List what can still sign for the Tempo Account: its original key, its access keys, and its funded channels.',
   mcp: { annotations: { idempotentHint: true, openWorldHint: true, readOnlyHint: true } },
   output: z.object({
     account: z.string(),
+    channels: z
+      .array(
+        z.object({
+          closing: z.boolean().describe('Whether the payer requested to close the channel'),
+          hash: z.string().describe('The transaction that opened the channel'),
+          id: z.string(),
+          openedAt: z.string(),
+          payee: z.string(),
+          remaining: z
+            .string()
+            .describe('The deposit that vouchers can still move to the payee, in token units'),
+          signer: z.string().describe('The address whose vouchers the channel accepts'),
+          signerIsOriginalKey: z
+            .boolean()
+            .describe("true when the account's original key signs, which works even once retired"),
+          symbol: z.string().nullable(),
+          token: z.string(),
+        }),
+      )
+      .describe('The funded channels whose deposit vouchers can still move'),
     complete: z
       .boolean()
       .describe(
@@ -33,6 +53,10 @@ export default Cli.command({
       z.object({
         address: z.string(),
         authorizedAt: z.string(),
+        calls: z
+          .union([z.literal('any'), z.array(z.string())])
+          .nullable()
+          .describe('any, or the contracts that the access key may call. null when it cannot sign'),
         expiresAt: z
           .string()
           .nullable()
@@ -77,11 +101,16 @@ export default Cli.command({
       '',
       data.keys.length
         ? Render.table({
-            columns: ['STATUS', 'TYPE', 'SPENDING', 'EXPIRES', 'ADDRESS'],
+            columns: ['STATUS', 'TYPE', 'SPENDING', 'CALLS', 'EXPIRES', 'ADDRESS'],
             rows: data.keys.map((key) => [
               status[key.status],
               key.type,
               key.spending === 'unlimited' ? Render.paint('red', 'unlimited') : key.spending,
+              (() => {
+                if (key.calls === null) return null
+                if (key.calls === 'any') return 'any'
+                return `${key.calls.length} ${key.calls.length === 1 ? 'contract' : 'contracts'}`
+              })(),
               key.status === 'revoked' ? null : (Render.date(key.expiresAt) ?? 'never'),
               Render.paint('dim', key.address),
             ]),
@@ -90,6 +119,25 @@ export default Cli.command({
       '',
       `${active} access ${active === 1 ? 'key' : 'keys'} can sign for the account.`,
     ]
+    if (data.channels.length)
+      lines.push(
+        '',
+        Render.paint('bold', 'Funded channels'),
+        Render.table({
+          columns: ['REMAINING', 'SIGNER', 'PAYEE', 'STATE'],
+          right: [0],
+          rows: data.channels.map((channel) => [
+            Render.amount(channel.remaining, channel.symbol ?? Render.short(channel.token)),
+            channel.signerIsOriginalKey
+              ? Render.paint('yellow', 'original key')
+              : Render.short(channel.signer),
+            Render.short(channel.payee),
+            channel.closing ? 'closing' : 'open',
+          ]),
+        }),
+        '',
+        `Vouchers can still move ${data.channels.length} ${data.channels.length === 1 ? 'deposit' : 'deposits'} to ${data.channels.length === 1 ? 'its payee' : 'their payees'}.`,
+      )
     if (!data.complete)
       lines.push(Render.paint('yellow', 'The account has more grants than the CLI reads.'))
     return lines.join('\n')
